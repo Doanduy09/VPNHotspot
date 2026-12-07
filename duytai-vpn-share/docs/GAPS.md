@@ -1,26 +1,33 @@
-# Gaps vs Mygod/VPNHotspot — scope Duytai VPN Share
+# Gaps vs Mygod/VPNHotspot — Duytai VPN Share v0.2
 
-## Cố ý KHÔNG làm lại (tránh bẫy maintain)
+## Làm (hoàn thiện cho case v2flyNG)
 
-1. Soft AP / Wi-Fi repeater / P2P group (phụ thuộc Wi-Fi HAL từng OEM).
-2. Cài priv-app systemizer chỉ để sửa SSID hotspot.
-3. Client MAC block UI đầy đủ.
-4. Hỗ trợ “fake VPN” adblock apps — chỉ tối ưu **V2Ray VpnService thật**.
+1. One-tap / `wait-start` (chờ VPN + tether)
+2. Auto `tether_offload_disabled=1` + restore
+3. Watchdog heal khi `tun*` / tether iface đổi
+4. Loại `wlan0` STA khỏi downstream
+5. DNS ACCEPT + MASQUERADE trên VPN
+6. Block IPv6 FORWARD từ tether (tránh leak dual-stack)
+7. Magisk autostart + uninstall clean
+8. QS Tile + foreground notification
+9. `status --json` cho UI
+10. Rule tagged `comment=duytai-vpnshare` → clean idempotent
 
-## Tối ưu đúng pain anh gặp
+## Không làm (tránh bẫy OEM)
 
-1. **Hotspot + VPN cùng lúc “mất mạng / không share được”**  
-   → Tự `settings put global tether_offload_disabled 1` khi start; restore khi stop.
-2. **Phải mở nhiều app / nhiều nút**  
-   → Một lệnh / một nút: detect `tun*` của v2fly → detect iface tether → apply FORWARD + MASQUERADE.
-3. **VPN reconnect là rule chết**  
-   → Watchdog 3s: nếu `tun*` đổi hoặc mất rule → re-apply.
-4. **Sau reboot quên bật lại**  
-   → Magisk `service.sh` đợi VPN + tether rồi auto-start (opt-in file flag).
+- Soft AP / Wi-Fi repeater / P2P (dùng upstream VPN Hotspot)
+- Client MAC allow/block UI
+- priv-app systemizer / OVERRIDE_WIFI_CONFIG
+- Fake-VPN adblock stacks
 
-## Phase 2 (sau khi MVP ổn trên máy anh)
+## Side effects (Clean)
 
-- Tile Quick Settings “VPN Share”
-- Intent từ v2flyNG (nếu app hỗ trợ)
-- Logcat panel trong app
-- Whitelist chỉ USB tether hoặc chỉ Wi-Fi hotspot
+| Mutation | On start | On stop/clean |
+| :--- | :--- | :--- |
+| `ip_forward=1` | set | left 1 (benign; tether may need it) |
+| `rp_filter=0` all ifaces | set | not restored (common tether need) |
+| `ipv6 conf.all.forwarding` | 0 + save prev | restore prev |
+| `tether_offload_disabled` | 1 + save prev | restore prev |
+| iptables filter/nat chains `DUYTAI_VPNSHARE*` | create | flush+delete |
+| ip6tables REJECT on tether | create | flush+delete |
+| watchdog pid | start | kill |

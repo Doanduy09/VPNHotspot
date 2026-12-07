@@ -2,13 +2,17 @@
 
 Repo này là fork của [Mygod/VPNHotspot](https://github.com/Mygod/VPNHotspot) (Apache-2.0).
 
-**Lớp tối ưu thêm của DOANDUY** (v2flyNG 1-chạm + Magisk watchdog): xem thư mục [`duytai-vpn-share/`](./duytai-vpn-share/).
+**Lớp tối ưu DOANDUY v0.2.0** — [`duytai-vpn-share/`](./duytai-vpn-share/): Magisk + CLI + app 1 chạm cho **v2flyNG → Hotspot**.
 
-- Magisk zip build: `cd duytai-vpn-share/magisk && zip -qr Duytai-VPNShare-Magisk.zip .`
-- CLI: `su -c duytai-vpnshare start|stop|status`
+```bash
+cd duytai-vpn-share/magisk && zip -qr Duytai-VPNShare-Magisk-v0.2.0.zip .
+# sau reboot: bật v2flyNG + Hotspot rồi
+su -c duytai-vpnshare wait-start
+```
+
+Chi tiết: [`duytai-vpn-share/README.md`](./duytai-vpn-share/README.md).
 
 ---
-
 # VPN Hotspot
 
 [![Releases](https://img.shields.io/github/downloads/Mygod/VPNHotspot/total.svg)](https://github.com/Mygod/VPNHotspot/releases)

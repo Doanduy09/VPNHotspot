@@ -1,10 +1,11 @@
 #!/system/bin/sh
-# Magisk late_start service — optional autostart
 MODDIR="${0%/*}"
+BIN="$MODDIR/system/bin/duytai-vpnshare"
 (
-  sleep 15
-  if [ -x "$MODDIR/system/bin/duytai-vpnshare" ]; then
-    "$MODDIR/system/bin/duytai-vpnshare" boot
+  # Wait for late_start / netd
+  sleep 20
+  if [ -x "$BIN" ]; then
+    "$BIN" boot
   elif [ -x /system/bin/duytai-vpnshare ]; then
     /system/bin/duytai-vpnshare boot
   fi

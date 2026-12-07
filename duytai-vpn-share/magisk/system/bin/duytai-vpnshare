@@ -1,16 +1,24 @@
 #!/system/bin/sh
-# Duytai VPN Share — root engine (v2flyNG / v2rayNG → tether)
-# Apache-2.0 — inspired by routing ideas in Mygod/VPNHotspot
+# Duytai VPN Share v0.2.0 — root engine (v2flyNG / v2rayNG / Clash Meta → system tether)
+# Apache-2.0 — routing ideas inspired by Mygod/VPNHotspot (tether_offload + MASQUERADE).
+# All netfilter mutations are tagged comment=duytai-vpnshare and reversible via `stop`/`clean`.
 
 set -eu
 
+VERSION="0.2.0"
 TAG="duytai-vpnshare"
 STATE_DIR="${STATE_DIR:-/data/adb/duytai-vpnshare}"
 FLAG_AUTO="$STATE_DIR/autostart"
 FLAG_RUN="$STATE_DIR/running"
 FLAG_OFFLOAD="$STATE_DIR/offload_prev"
-CHAIN="DUYTAI_VPNSHARE"
+FLAG_IPV6="$STATE_DIR/ipv6_forward_prev"
+LOCK_FILE="$STATE_DIR/lock"
 WATCH_PID="$STATE_DIR/watchdog.pid"
+CHAIN="DUYTAI_VPNSHARE"
+CHAIN_NAT="DUYTAI_VPNSHARE_NAT"
+CHAIN6="DUYTAI_VPNSHARE6"
+COMMENT="duytai-vpnshare"
+WATCH_SEC="${WATCH_SEC:-3}"
 
 log() { log -t "$TAG" "$1" 2>/dev/null || echo "[$TAG] $1"; }
 
@@ -22,64 +30,98 @@ need_root() {
 }
 
 ensure_state() {
-  mkdir -p "$STATE_DIR"
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
 }
 
-# Prefer tun interfaces owned by VPN apps (v2ray / v2fly / clash / sing-box)
+with_lock() {
+  ensure_state
+  # flock may be missing on some Android; fall back to mkdir lock
+  if command -v flock >/dev/null 2>&1; then
+    flock -w 15 "$LOCK_FILE" "$@"
+  else
+    i=0
+    while ! mkdir "$LOCK_FILE.d" 2>/dev/null; do
+      i=$((i + 1))
+      [ "$i" -lt 30 ] || { echo "lock busy"; exit 9; }
+      sleep 0.5
+    done
+    "$@"
+    r=$?
+    rmdir "$LOCK_FILE.d" 2>/dev/null || true
+    return $r
+  fi
+}
+
+iface_up() {
+  [ -d "/sys/class/net/$1" ] || return 1
+  # operstate may be unknown on some USB; accept UP flag from ip
+  if command -v ip >/dev/null 2>&1; then
+    ip -o link show "$1" 2>/dev/null | grep -q ',UP' && return 0
+  fi
+  [ -f "/sys/class/net/$1/operstate" ] || return 0
+  st=$(cat "/sys/class/net/$1/operstate" 2>/dev/null || echo unknown)
+  case "$st" in
+    up|unknown) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# VPN upstream: prefer tun* that looks like Android VpnService / Xray / Meta
 find_vpn_iface() {
-  for i in /sys/class/net/tun*; do
+  # 1) default route via tun*
+  if command -v ip >/dev/null 2>&1; then
+    via=$(ip -4 route show default 2>/dev/null | awk '{
+      for (i=1;i<=NF;i++) if ($i=="dev") { print $(i+1); exit }
+    }')
+    case "$via" in
+      tun*|meta*|wvpn*|utun*) echo "$via"; return 0 ;;
+    esac
+  fi
+  # 2) first UP tun*
+  for i in /sys/class/net/tun* /sys/class/net/meta /sys/class/net/wvpn; do
     [ -e "$i" ] || continue
-    basename "$i"
+    n=$(basename "$i")
+    iface_up "$n" || continue
+    echo "$n"
     return 0
-  done
-  # Some stacks use meta / wvpn / tun2
-  for name in tun0 tun1 tun2 meta wvpn; do
-    if [ -d "/sys/class/net/$name" ]; then
-      echo "$name"
-      return 0
-    fi
   done
   return 1
 }
 
-# Common Android tether ifaces
+# Downstream tether: AP / USB / Ethernet — NEVER wlan0 (usually STA uplink)
 find_tether_ifaces() {
-  found=""
-  for name in wlan1 wlan2 ap0 softap0 rndis0 usb0 ncm0 eth0; do
-    if [ -d "/sys/class/net/$name" ]; then
-      # skip if no carrier and not usb (usb may come later)
-      found="$found $name"
-    fi
+  out=""
+  add() {
+    n="$1"
+    case "$n" in
+      wlan0|lo|dummy*|rmnet*|ccmni*|ifb*|sit*|ip6tnl*|gre*|bond*) return 0 ;;
+    esac
+    iface_up "$n" || return 0
+    case " $out " in
+      *" $n "*) ;;
+      *) out="$out $n" ;;
+    esac
+  }
+  for name in wlan1 wlan2 ap0 softap0 soft_ap0 p2p0 p2p-wlan0-0 rndis0 usb0 ncm0 eth0; do
+    [ -d "/sys/class/net/$name" ] && add "$name"
   done
-  # Also any iface matching ap/wlan tether patterns with IPv4
   for i in /sys/class/net/*; do
     n=$(basename "$i")
     case "$n" in
-      wlan*|ap*|softap*|rndis*|usb*|ncm*)
-        echo "$found" | grep -q "$n" && continue
-        found="$found $n"
-        ;;
+      ap*|softap*|soft_ap*|p2p-*|rndis*|usb*|ncm*|wlan[1-9]*) add "$n" ;;
     esac
   done
-  echo "$found" | xargs
+  # trim
+  echo "$out" | xargs
 }
 
-ipt() {
-  if command -v iptables >/dev/null 2>&1; then
-    iptables "$@"
-  else
-    echo "iptables missing" >&2
-    return 1
-  fi
-}
-
-ip6() {
-  command -v ip6tables >/dev/null 2>&1 && ip6tables "$@" || true
-}
+ipt() { iptables "$@"; }
+ipt6() { command -v ip6tables >/dev/null 2>&1 && ip6tables "$@" || true; }
 
 disable_tether_offload() {
   prev=$(settings get global tether_offload_disabled 2>/dev/null || echo "")
-  echo "$prev" > "$FLAG_OFFLOAD"
+  printf '%s' "$prev" > "$FLAG_OFFLOAD"
   settings put global tether_offload_disabled 1 2>/dev/null || true
   log "tether_offload_disabled=1 (prev=$prev)"
 }
@@ -87,12 +129,33 @@ disable_tether_offload() {
 restore_tether_offload() {
   if [ -f "$FLAG_OFFLOAD" ]; then
     prev=$(cat "$FLAG_OFFLOAD")
-    if [ -n "$prev" ] && [ "$prev" != "null" ]; then
-      settings put global tether_offload_disabled "$prev" 2>/dev/null || true
-    else
-      settings put global tether_offload_disabled 0 2>/dev/null || true
-    fi
+    case "$prev" in
+      ""|null) settings put global tether_offload_disabled 0 2>/dev/null || true ;;
+      *) settings put global tether_offload_disabled "$prev" 2>/dev/null || true ;;
+    esac
     rm -f "$FLAG_OFFLOAD"
+  fi
+}
+
+sysctl_prep() {
+  echo 1 > /proc/sys/net/ipv4/ip_forward
+  # Avoid asymmetric path drops on tether clients
+  for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
+    echo 0 > "$f" 2>/dev/null || true
+  done
+  # IPv6: block forwarding by default for stable VPN share (many VPN stacks are IPv4-only)
+  if [ -f /proc/sys/net/ipv6/conf/all/forwarding ]; then
+    prev6=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || echo 0)
+    printf '%s' "$prev6" > "$FLAG_IPV6"
+    echo 0 > /proc/sys/net/ipv6/conf/all/forwarding
+  fi
+}
+
+restore_ipv6_forward() {
+  if [ -f "$FLAG_IPV6" ]; then
+    prev=$(cat "$FLAG_IPV6")
+    echo "${prev:-0}" > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || true
+    rm -f "$FLAG_IPV6"
   fi
 }
 
@@ -100,113 +163,46 @@ flush_rules() {
   ipt -t filter -D FORWARD -j "$CHAIN" 2>/dev/null || true
   ipt -t filter -F "$CHAIN" 2>/dev/null || true
   ipt -t filter -X "$CHAIN" 2>/dev/null || true
-  ipt -t nat -D POSTROUTING -j "${CHAIN}_NAT" 2>/dev/null || true
-  ipt -t nat -F "${CHAIN}_NAT" 2>/dev/null || true
-  ipt -t nat -X "${CHAIN}_NAT" 2>/dev/null || true
-  # loose cleanup of our comments
-  while ipt -t nat -D POSTROUTING -m comment --comment duytai-vpnshare -j MASQUERADE 2>/dev/null; do :; done
+  ipt -t nat -D POSTROUTING -j "$CHAIN_NAT" 2>/dev/null || true
+  ipt -t nat -F "$CHAIN_NAT" 2>/dev/null || true
+  ipt -t nat -X "$CHAIN_NAT" 2>/dev/null || true
+  # Drop any leftover marked rules (interrupted runs)
+  while ipt -t filter -D FORWARD -m comment --comment "$COMMENT" -j ACCEPT 2>/dev/null; do :; done
+  while ipt -t nat -D POSTROUTING -m comment --comment "$COMMENT" -j MASQUERADE 2>/dev/null; do :; done
+  ipt6 -t filter -D FORWARD -j "$CHAIN6" 2>/dev/null || true
+  ipt6 -t filter -F "$CHAIN6" 2>/dev/null || true
+  ipt6 -t filter -X "$CHAIN6" 2>/dev/null || true
 }
 
 apply_rules() {
   vpn="$1"
   shift
   tethers="$*"
-  [ -n "$vpn" ] || return 1
-  [ -n "$tethers" ] || return 1
+  [ -n "$vpn" ] && [ -n "$tethers" ] || return 1
 
-  echo 1 > /proc/sys/net/ipv4/ip_forward
+  sysctl_prep
+  flush_rules
 
   ipt -t filter -N "$CHAIN" 2>/dev/null || ipt -t filter -F "$CHAIN"
-  ipt -t nat -N "${CHAIN}_NAT" 2>/dev/null || ipt -t nat -F "${CHAIN}_NAT"
-
-  # Ensure jump once
+  ipt -t nat -N "$CHAIN_NAT" 2>/dev/null || ipt -t nat -F "$CHAIN_NAT"
   ipt -t filter -C FORWARD -j "$CHAIN" 2>/dev/null || ipt -t filter -I FORWARD 1 -j "$CHAIN"
-  ipt -t nat -C POSTROUTING -j "${CHAIN}_NAT" 2>/dev/null || ipt -t nat -I POSTROUTING 1 -j "${CHAIN}_NAT"
+  ipt -t nat -C POSTROUTING -j "$CHAIN_NAT" 2>/dev/null || ipt -t nat -I POSTROUTING 1 -j "$CHAIN_NAT"
+
+  # Drop IPv6 from tether clients (prevents leak / broken dual-stack)
+  ipt6 -t filter -N "$CHAIN6" 2>/dev/null || ipt6 -t filter -F "$CHAIN6"
+  ipt6 -t filter -C FORWARD -j "$CHAIN6" 2>/dev/null || ipt6 -t filter -I FORWARD 1 -j "$CHAIN6"
 
   for t in $tethers; do
     [ -d "/sys/class/net/$t" ] || continue
-    # tether → VPN
-    ipt -t filter -A "$CHAIN" -i "$t" -o "$vpn" -j ACCEPT
-    ipt -t filter -A "$CHAIN" -i "$vpn" -o "$t" -m state --state RELATED,ESTABLISHED -j ACCEPT
-    ipt -t nat -A "${CHAIN}_NAT" -o "$vpn" -j MASQUERADE
-    log "forward $t <-> $vpn"
+    ipt -t filter -A "$CHAIN" -i "$t" -o "$vpn" -m comment --comment "$COMMENT" -j ACCEPT
+    ipt -t filter -A "$CHAIN" -i "$vpn" -o "$t" -m state --state RELATED,ESTABLISHED -m comment --comment "$COMMENT" -j ACCEPT
+    # DNS to VPN (UDP/TCP 53) — clients often use gateway as DNS
+    ipt -t filter -A "$CHAIN" -i "$t" -p udp --dport 53 -m comment --comment "$COMMENT" -j ACCEPT
+    ipt -t filter -A "$CHAIN" -i "$t" -p tcp --dport 53 -m comment --comment "$COMMENT" -j ACCEPT
+    ipt -t nat -A "$CHAIN_NAT" -o "$vpn" -m comment --comment "$COMMENT" -j MASQUERADE
+    ipt6 -t filter -A "$CHAIN6" -i "$t" -m comment --comment "$COMMENT" -j REJECT --reject-with icmp6-adm-prohibited
+    log "forward $t <-> $vpn (+DNS, v6-block)"
   done
-}
-
-start_share() {
-  need_root
-  ensure_state
-  vpn=$(find_vpn_iface) || {
-    echo "No VPN tun* interface. Connect v2flyNG first." >&2
-    exit 2
-  }
-  tethers=$(find_tether_ifaces)
-  if [ -z "$tethers" ]; then
-    echo "No tether iface yet. Turn on Wi-Fi hotspot (or USB tethering), then retry." >&2
-    exit 3
-  fi
-
-  disable_tether_offload
-  flush_rules
-  apply_rules "$vpn" $tethers
-  echo "$vpn" > "$STATE_DIR/vpn_iface"
-  echo "$tethers" > "$STATE_DIR/tether_ifaces"
-  date +%s > "$FLAG_RUN"
-  start_watchdog
-  echo "OK: sharing VPN($vpn) → tether($tethers)"
-}
-
-stop_share() {
-  need_root
-  ensure_state
-  stop_watchdog
-  flush_rules
-  restore_tether_offload
-  rm -f "$FLAG_RUN" "$STATE_DIR/vpn_iface" "$STATE_DIR/tether_ifaces"
-  echo "OK: stopped"
-}
-
-status_share() {
-  ensure_state
-  echo "running_file=$([ -f "$FLAG_RUN" ] && echo yes || echo no)"
-  echo "vpn=$(find_vpn_iface 2>/dev/null || echo none)"
-  echo "tether=$(find_tether_ifaces)"
-  if [ -f "$STATE_DIR/vpn_iface" ]; then
-    echo "last_vpn=$(cat "$STATE_DIR/vpn_iface")"
-    echo "last_tether=$(cat "$STATE_DIR/tether_ifaces" 2>/dev/null || true)"
-  fi
-  ipt -t filter -S "$CHAIN" 2>/dev/null || echo "chain: absent"
-}
-
-heal_if_needed() {
-  [ -f "$FLAG_RUN" ] || return 0
-  vpn=$(find_vpn_iface) || {
-    log "VPN down — waiting"
-    return 0
-  }
-  tethers=$(find_tether_ifaces)
-  [ -n "$tethers" ] || return 0
-  last=$(cat "$STATE_DIR/vpn_iface" 2>/dev/null || true)
-  # Re-apply if iface changed or chain missing
-  if [ "$vpn" != "$last" ] || ! ipt -t filter -L "$CHAIN" >/dev/null 2>&1; then
-    log "heal: re-apply $vpn / $tethers"
-    flush_rules
-    apply_rules "$vpn" $tethers
-    echo "$vpn" > "$STATE_DIR/vpn_iface"
-    echo "$tethers" > "$STATE_DIR/tether_ifaces"
-  fi
-}
-
-start_watchdog() {
-  stop_watchdog
-  (
-    while [ -f "$FLAG_RUN" ]; do
-      heal_if_needed
-      sleep 3
-    done
-  ) &
-  echo $! > "$WATCH_PID"
-  log "watchdog pid $(cat "$WATCH_PID")"
 }
 
 stop_watchdog() {
@@ -214,49 +210,154 @@ stop_watchdog() {
     kill "$(cat "$WATCH_PID")" 2>/dev/null || true
     rm -f "$WATCH_PID"
   fi
+  # also kill any leftover by pattern
+  pkill -f "duytai-vpnshare-watchdog" 2>/dev/null || true
 }
 
-autostart_enable() {
+start_watchdog() {
+  stop_watchdog
+  # Subshell marked for pkill; loop heals iface/rule drift
+  (
+    echo "duytai-vpnshare-watchdog" >/dev/null
+    while [ -f "$FLAG_RUN" ]; do
+      heal_if_needed || true
+      sleep "$WATCH_SEC"
+    done
+  ) &
+  echo $! > "$WATCH_PID"
+  log "watchdog pid=$(cat "$WATCH_PID") every ${WATCH_SEC}s"
+}
+
+heal_if_needed() {
+  [ -f "$FLAG_RUN" ] || return 0
+  vpn=$(find_vpn_iface) || { log "heal: VPN down"; return 0; }
+  tethers=$(find_tether_ifaces)
+  [ -n "$tethers" ] || { log "heal: no tether"; return 0; }
+  last=$(cat "$STATE_DIR/vpn_iface" 2>/dev/null || true)
+  last_t=$(cat "$STATE_DIR/tether_ifaces" 2>/dev/null || true)
+  if [ "$vpn" != "$last" ] || [ "$tethers" != "$last_t" ] || ! ipt -t filter -L "$CHAIN" >/dev/null 2>&1; then
+    log "heal: re-apply vpn=$vpn tether=$tethers"
+    apply_rules "$vpn" $tethers
+    echo "$vpn" > "$STATE_DIR/vpn_iface"
+    echo "$tethers" > "$STATE_DIR/tether_ifaces"
+  fi
+}
+
+do_start() {
   need_root
   ensure_state
-  touch "$FLAG_AUTO"
-  echo "autostart on"
+  vpn=$(find_vpn_iface) || {
+    echo "ERR:NO_VPN — Bật v2flyNG/v2rayNG (VpnService) trước." >&2
+    exit 2
+  }
+  tethers=$(find_tether_ifaces)
+  if [ -z "$tethers" ]; then
+    echo "ERR:NO_TETHER — Bật Hotspot Wi-Fi hoặc USB tethering trước." >&2
+    exit 3
+  fi
+  disable_tether_offload
+  apply_rules "$vpn" $tethers
+  echo "$vpn" > "$STATE_DIR/vpn_iface"
+  echo "$tethers" > "$STATE_DIR/tether_ifaces"
+  date -u +%Y-%m-%dT%H:%M:%SZ > "$FLAG_RUN" 2>/dev/null || date +%s > "$FLAG_RUN"
+  start_watchdog
+  echo "OK version=$VERSION vpn=$vpn tether=$tethers"
 }
 
-autostart_disable() {
+do_stop() {
   need_root
   ensure_state
-  rm -f "$FLAG_AUTO"
-  echo "autostart off"
+  stop_watchdog
+  flush_rules
+  restore_tether_offload
+  restore_ipv6_forward
+  rm -f "$FLAG_RUN" "$STATE_DIR/vpn_iface" "$STATE_DIR/tether_ifaces"
+  echo "OK stopped"
 }
 
-# Magisk late_start: wait for VPN+tether then start if flag set
+do_clean() {
+  need_root
+  ensure_state
+  stop_watchdog
+  flush_rules
+  restore_tether_offload
+  restore_ipv6_forward
+  rm -f "$FLAG_RUN" "$STATE_DIR/vpn_iface" "$STATE_DIR/tether_ifaces" "$WATCH_PID"
+  echo "OK cleaned"
+}
+
+do_status() {
+  ensure_state
+  vpn=$(find_vpn_iface 2>/dev/null || true)
+  tether=$(find_tether_ifaces)
+  running=no
+  [ -f "$FLAG_RUN" ] && running=yes
+  chain=absent
+  ipt -t filter -L "$CHAIN" >/dev/null 2>&1 && chain=present
+  offload=$(settings get global tether_offload_disabled 2>/dev/null || echo "?")
+  if [ "${1:-}" = "--json" ]; then
+    printf '{"version":"%s","running":%s,"vpn":"%s","tether":"%s","chain":"%s","tether_offload_disabled":"%s","autostart":%s}\n' \
+      "$VERSION" \
+      "$([ "$running" = yes ] && echo true || echo false)" \
+      "${vpn:-}" \
+      "$(echo "$tether" | xargs | sed 's/ /,/g')" \
+      "$chain" \
+      "$offload" \
+      "$([ -f "$FLAG_AUTO" ] && echo true || echo false)"
+  else
+    echo "version=$VERSION"
+    echo "running=$running"
+    echo "vpn=${vpn:-none}"
+    echo "tether=${tether:-none}"
+    echo "chain=$chain"
+    echo "tether_offload_disabled=$offload"
+    echo "autostart=$([ -f "$FLAG_AUTO" ] && echo yes || echo no)"
+    [ -f "$STATE_DIR/vpn_iface" ] && echo "last_vpn=$(cat "$STATE_DIR/vpn_iface")"
+    [ -f "$STATE_DIR/tether_ifaces" ] && echo "last_tether=$(cat "$STATE_DIR/tether_ifaces")"
+  fi
+}
+
+do_wait_start() {
+  need_root
+  ensure_state
+  timeout_s="${1:-45}"
+  i=0
+  while [ "$i" -lt "$timeout_s" ]; do
+    if find_vpn_iface >/dev/null 2>&1 && [ -n "$(find_tether_ifaces)" ]; then
+      with_lock do_start
+      return $?
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  echo "ERR:TIMEOUT — hết ${timeout_s}s chờ VPN+hotspot." >&2
+  exit 4
+}
+
 boot_try() {
   need_root
   ensure_state
   [ -f "$FLAG_AUTO" ] || exit 0
-  i=0
-  while [ "$i" -lt 60 ]; do
-    if find_vpn_iface >/dev/null 2>&1 && [ -n "$(find_tether_ifaces)" ]; then
-      start_share && exit 0
-    fi
-    i=$((i + 1))
-    sleep 2
-  done
-  log "boot_try: gave up waiting for VPN/tether"
+  log "boot: autostart enabled, waiting…"
+  with_lock do_wait_start 90 || log "boot: wait_start failed"
 }
 
 cmd="${1:-}"
+[ "$#" -gt 0 ] && shift
 case "$cmd" in
-  start) start_share ;;
-  stop) stop_share ;;
-  status) status_share ;;
-  heal) need_root; ensure_state; heal_if_needed ;;
-  autostart-on) autostart_enable ;;
-  autostart-off) autostart_disable ;;
+  start) with_lock do_start ;;
+  stop) with_lock do_stop ;;
+  clean) with_lock do_clean ;;
+  status) do_status "${1:-}" ;;
+  heal) need_root; ensure_state; with_lock heal_if_needed; echo OK ;;
+  wait-start) with_lock do_wait_start "${1:-45}" ;;
+  autostart-on) need_root; ensure_state; touch "$FLAG_AUTO"; echo "autostart on" ;;
+  autostart-off) need_root; ensure_state; rm -f "$FLAG_AUTO"; echo "autostart off" ;;
   boot) boot_try ;;
+  version) echo "$VERSION" ;;
   *)
-    echo "Usage: duytai-vpnshare {start|stop|status|heal|autostart-on|autostart-off|boot}"
+    echo "Duytai VPN Share $VERSION"
+    echo "Usage: duytai-vpnshare {start|stop|clean|status [--json]|heal|wait-start [sec]|autostart-on|autostart-off|boot|version}"
     exit 1
     ;;
 esac

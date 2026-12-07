@@ -1,21 +1,26 @@
 package com.doanduy.vpnshare
 
 import java.io.BufferedReader
-import java.io.InputStreamReader
 
 object RootShell {
-    data class Result(val code: Int, val out: String, val err: String)
+    data class Result(val code: Int, val out: String, val err: String) {
+        val ok get() = code == 0
+        val message get() = when {
+            out.isNotBlank() && err.isNotBlank() -> "$out\n$err"
+            out.isNotBlank() -> out
+            else -> err
+        }
+    }
 
-    fun run(vararg args: String): Result {
-        val cmd = listOf("su", "-c", args.joinToString(" "))
-        val p = ProcessBuilder(cmd)
+    fun run(command: String): Result {
+        val p = ProcessBuilder("su", "-c", command)
             .redirectErrorStream(false)
             .start()
         val out = p.inputStream.bufferedReader().use(BufferedReader::readText)
         val err = p.errorStream.bufferedReader().use(BufferedReader::readText)
-        val code = p.waitFor()
-        return Result(code, out.trim(), err.trim())
+        return Result(p.waitFor(), out.trim(), err.trim())
     }
 
-    fun vpnshare(subcommand: String): Result = run("duytai-vpnshare", subcommand)
+    fun vpnshare(vararg args: String): Result =
+        run(args.joinToString(" ", prefix = "duytai-vpnshare "))
 }
