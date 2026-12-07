@@ -30,7 +30,7 @@ object ShareController {
                 tether = pick("tether"),
                 chain = pick("chain"),
                 offloadDisabled = pick("tether_offload_disabled"),
-                autostart = pick("autostart") == "true",
+                autostart = pick("zerotouch") == "true" || pick("autostart") == "true",
                 raw = r.out,
             )
         } else {
@@ -42,7 +42,7 @@ object ShareController {
                 tether = Regex("tether=(\\S+)").find(text.out)?.groupValues?.getOrNull(1).orEmpty(),
                 chain = Regex("chain=(\\S+)").find(text.out)?.groupValues?.getOrNull(1).orEmpty(),
                 offloadDisabled = "?",
-                autostart = text.out.contains("autostart=yes"),
+                autostart = text.out.contains("zerotouch=true") || text.out.contains("autostart=yes"),
                 raw = text.message,
             )
         }

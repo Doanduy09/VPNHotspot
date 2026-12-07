@@ -1,12 +1,11 @@
 #!/system/bin/sh
+# late_start: always run zero-touch daemon (Magisk + KernelSU)
 MODDIR="${0%/*}"
 BIN="$MODDIR/system/bin/duytai-vpnshare"
+[ -x "$BIN" ] || BIN=/system/bin/duytai-vpnshare
 (
-  # Wait for late_start / netd
-  sleep 20
-  if [ -x "$BIN" ]; then
-    "$BIN" boot
-  elif [ -x /system/bin/duytai-vpnshare ]; then
-    /system/bin/duytai-vpnshare boot
-  fi
+  # Wait for netd / VpnService / wifi
+  sleep 25
+  [ -x "$BIN" ] || exit 0
+  "$BIN" boot
 ) &

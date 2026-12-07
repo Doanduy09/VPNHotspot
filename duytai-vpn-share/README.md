@@ -1,67 +1,31 @@
-# Duytai VPN Share v0.2.0
+# Duytai VPN Share v0.3.0 — zero-touch
 
-Lớp tối ưu trên fork [Doanduy09/VPNHotspot](https://github.com/Doanduy09/VPNHotspot) (upstream [Mygod/VPNHotspot](https://github.com/Mygod/VPNHotspot), Apache-2.0).
+Cài **một lần** vào **Magisk hoặc KernelSU** → reboot → dùng bình thường.
 
-**Mục tiêu:** làm **hoàn thiện** đúng pain v2flyNG — 1 chạm share VPN ra hotspot — không clone Soft AP / repeater OEM.
+## Anh chỉ cần
 
-## A→Z trên máy root
-
-1. Zip `magisk/` → Magisk → Modules → Install from storage → **Reboot**
+1. Cài `Duytai-VPNShare-Magisk-v0.3.0.zip` trong Magisk / KernelSU → **Reboot**
 2. Bật **v2flyNG** (Connected)
 3. Bật **Hotspot** (hoặc USB tethering)
-4. Một trong các cách:
-   - App UI: **Bật share VPN** (bật sẵn “Chờ VPN + Hotspot”)
-   - Quick Settings tile **VPN Share**
-   - CLI: `su -c duytai-vpnshare wait-start`
+
+→ Module **tự share**. Không `adb shell`, không gõ `duytai-vpnshare`.
+
+Máy kia nối Wi‑Fi hotspot của anh là đi qua V2Ray.
+
+## Tắt / bật lại (hiếm khi cần)
 
 ```bash
+su -c duytai-vpnshare disable   # tắt zero-touch
+su -c duytai-vpnshare enable    # bật lại
 su -c duytai-vpnshare status --json
-su -c duytai-vpnshare stop
-su -c duytai-vpnshare clean          # gỡ rule + restore tether_offload
-su -c duytai-vpnshare autostart-on   # sau reboot tự chờ VPN+hotspot
 ```
 
-## Đóng gói Magisk
+## Tải
 
-```bash
-cd duytai-vpn-share/magisk
-zip -qr Duytai-VPNShare-Magisk-v0.2.0.zip .
-```
+https://github.com/Doanduy09/VPNHotspot/releases
 
-Artifact sẵn: xem GitHub Release / `/opt/cursor/artifacts/Duytai-VPNShare-Magisk-v0.2.0.zip` khi build trên agent.
+## Ghi chú
 
-## Tối ưu so với chỉ dùng VPN Hotspot gốc
-
-| | VPN Hotspot | Duytai VPN Share |
-| :--- | :---: | :---: |
-| Share VPN→tether | ✅ | ✅ |
-| UI Soft AP / repeater / client MAC | ✅ | ❌ (dùng app gốc nếu cần) |
-| 1 nút + chờ VPN/hotspot | ❌ | ✅ `wait-start` |
-| Tắt `tether_offload` tự động | tay / setting | ✅ start/stop restore |
-| Heal khi `tun*` đổi | yếu | ✅ watchdog 3s |
-| Không nhầm `wlan0` STA | cẩn thận | ✅ loại `wlan0` |
-| Chặn IPv6 client leak | tuỳ | ✅ REJECT v6 từ tether |
-| Magisk boot autostart | ❌ | ✅ |
-| QS Tile + FGS | — | ✅ |
-| Clean có tag comment | daemon | ✅ `comment=duytai-vpnshare` |
-
-## Build app companion (tuỳ chọn)
-
-Cần Android SDK / JDK 17. Module Gradle riêng trong `duytai-vpn-share/` (không đụng `:mobile` upstream):
-
-```bash
-cd duytai-vpn-share
-# gắn SDK rồi:
-./gradlew :app:assembleRelease   # nếu đã có wrapper; hoặc mở bằng Android Studio
-```
-
-Không có SDK trên CI agent → dùng Magisk CLI là đường chính.
-
-## Cleanup / an toàn
-
-- `stop` / `clean` / gỡ Magisk module (`uninstall.sh`) đều gỡ chain + restore `tether_offload_disabled` + IPv6 forward.
-- Không ghi persistent ngoài flag autostart trong `/data/adb/duytai-vpnshare/`.
-
-## License
-
-Apache-2.0. Ghi công Mygod/VPNHotspot.
+- Upstream Soft AP / block client: dùng app VPN Hotspot gốc trong repo.
+- Zero-touch = daemon sau boot tự `start` khi có `tun*` + iface hotspot; mất một trong hai thì `stop`.
+- Apache-2.0 — cảm ơn [Mygod/VPNHotspot](https://github.com/Mygod/VPNHotspot).

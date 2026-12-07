@@ -1,6 +1,6 @@
 id=duytai-vpnshare
 name=Duytai VPN Share
-version=v0.2.0
-versionCode=2
+version=v0.3.0
+versionCode=3
 author=DOANDUY
-description=One-tap share v2flyNG/v2rayNG over Wi-Fi hotspot/USB tether (root). Watchdog heal, tether_offload off, IPv6 client block, Magisk autostart.
+description=ZERO-TOUCH: cài Magisk/KernelSU → reboot → bật v2flyNG + Hotspot là máy kia có net qua VPN. Không cần gõ lệnh.

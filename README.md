@@ -1,5 +1,18 @@
 # Duytai fork notes
 
+Fork của [Mygod/VPNHotspot](https://github.com/Mygod/VPNHotspot) (Apache-2.0).
+
+## Duytai VPN Share v0.3.0 — zero-touch (Magisk / KernelSU)
+
+Cài zip → reboot → bật v2flyNG + Hotspot là xong. **Không gõ lệnh.**
+
+- Release: https://github.com/Doanduy09/VPNHotspot/releases
+- Chi tiết: [`duytai-vpn-share/`](./duytai-vpn-share/)
+
+---
+
+# Duytai fork notes
+
 Repo này là fork của [Mygod/VPNHotspot](https://github.com/Mygod/VPNHotspot) (Apache-2.0).
 
 **Lớp tối ưu DOANDUY v0.2.0** — [`duytai-vpn-share/`](./duytai-vpn-share/): Magisk + CLI + app 1 chạm cho **v2flyNG → Hotspot**.

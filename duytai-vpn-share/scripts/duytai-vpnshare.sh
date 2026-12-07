@@ -5,20 +5,24 @@
 
 set -eu
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 TAG="duytai-vpnshare"
 STATE_DIR="${STATE_DIR:-/data/adb/duytai-vpnshare}"
+# Zero-touch: auto ON unless user creates disable flag
+FLAG_DISABLE="$STATE_DIR/disable"
 FLAG_AUTO="$STATE_DIR/autostart"
 FLAG_RUN="$STATE_DIR/running"
 FLAG_OFFLOAD="$STATE_DIR/offload_prev"
 FLAG_IPV6="$STATE_DIR/ipv6_forward_prev"
 LOCK_FILE="$STATE_DIR/lock"
 WATCH_PID="$STATE_DIR/watchdog.pid"
+DAEMON_PID="$STATE_DIR/daemon.pid"
 CHAIN="DUYTAI_VPNSHARE"
 CHAIN_NAT="DUYTAI_VPNSHARE_NAT"
 CHAIN6="DUYTAI_VPNSHARE6"
 COMMENT="duytai-vpnshare"
 WATCH_SEC="${WATCH_SEC:-3}"
+DAEMON_SEC="${DAEMON_SEC:-2}"
 
 log() { log -t "$TAG" "$1" 2>/dev/null || echo "[$TAG] $1"; }
 
@@ -295,15 +299,17 @@ do_status() {
   chain=absent
   ipt -t filter -L "$CHAIN" >/dev/null 2>&1 && chain=present
   offload=$(settings get global tether_offload_disabled 2>/dev/null || echo "?")
+  zt=false
+  auto_enabled && zt=true
   if [ "${1:-}" = "--json" ]; then
-    printf '{"version":"%s","running":%s,"vpn":"%s","tether":"%s","chain":"%s","tether_offload_disabled":"%s","autostart":%s}\n' \
+    printf '{"version":"%s","running":%s,"vpn":"%s","tether":"%s","chain":"%s","tether_offload_disabled":"%s","zerotouch":%s}\n' \
       "$VERSION" \
       "$([ "$running" = yes ] && echo true || echo false)" \
       "${vpn:-}" \
       "$(echo "$tether" | xargs | sed 's/ /,/g')" \
       "$chain" \
       "$offload" \
-      "$([ -f "$FLAG_AUTO" ] && echo true || echo false)"
+      "$zt"
   else
     echo "version=$VERSION"
     echo "running=$running"
@@ -311,7 +317,7 @@ do_status() {
     echo "tether=${tether:-none}"
     echo "chain=$chain"
     echo "tether_offload_disabled=$offload"
-    echo "autostart=$([ -f "$FLAG_AUTO" ] && echo yes || echo no)"
+    echo "zerotouch=$zt"
     [ -f "$STATE_DIR/vpn_iface" ] && echo "last_vpn=$(cat "$STATE_DIR/vpn_iface")"
     [ -f "$STATE_DIR/tether_ifaces" ] && echo "last_tether=$(cat "$STATE_DIR/tether_ifaces")"
   fi
@@ -334,12 +340,80 @@ do_wait_start() {
   exit 4
 }
 
+auto_enabled() {
+  # Default ON after Magisk/KernelSU install. Opt-out: `duytai-vpnshare disable`
+  [ -f "$FLAG_DISABLE" ] && return 1
+  return 0
+}
+
+# Forever supervisor: when VPN + tether appear → share; when either gone → stop.
+# User only opens v2flyNG + Hotspot — no CLI.
+daemon_loop() {
+  need_root
+  ensure_state
+  touch "$FLAG_AUTO"
+  echo $$ > "$DAEMON_PID"
+  log "daemon v$VERSION started (zero-touch)"
+  while true; do
+    if ! auto_enabled; then
+      if [ -f "$FLAG_RUN" ]; then
+        with_lock do_stop || true
+      fi
+      sleep "$DAEMON_SEC"
+      continue
+    fi
+    vpn_ok=0
+    tether_ok=0
+    find_vpn_iface >/dev/null 2>&1 && vpn_ok=1
+    [ -n "$(find_tether_ifaces)" ] && tether_ok=1
+    if [ "$vpn_ok" -eq 1 ] && [ "$tether_ok" -eq 1 ]; then
+      if [ ! -f "$FLAG_RUN" ]; then
+        log "daemon: VPN+tether ready → start"
+        with_lock do_start || true
+      else
+        with_lock heal_if_needed || true
+      fi
+    else
+      if [ -f "$FLAG_RUN" ]; then
+        log "daemon: VPN/tether gone → stop"
+        with_lock do_stop || true
+      fi
+    fi
+    sleep "$DAEMON_SEC"
+  done
+}
+
+start_daemon() {
+  need_root
+  ensure_state
+  stop_daemon
+  # Mark so Magisk/KernelSU service can find us
+  (
+    echo "duytai-vpnshare-daemon" >/dev/null
+    daemon_loop
+  ) &
+  echo $! > "$DAEMON_PID"
+  echo "OK daemon pid=$(cat "$DAEMON_PID") zero-touch=on"
+}
+
+stop_daemon() {
+  if [ -f "$DAEMON_PID" ]; then
+    kill "$(cat "$DAEMON_PID")" 2>/dev/null || true
+    rm -f "$DAEMON_PID"
+  fi
+  pkill -f "duytai-vpnshare-daemon" 2>/dev/null || true
+}
+
 boot_try() {
   need_root
   ensure_state
-  [ -f "$FLAG_AUTO" ] || exit 0
-  log "boot: autostart enabled, waiting…"
-  with_lock do_wait_start 90 || log "boot: wait_start failed"
+  touch "$FLAG_AUTO"
+  if ! auto_enabled; then
+    log "boot: disabled by user"
+    exit 0
+  fi
+  log "boot: starting zero-touch daemon"
+  start_daemon
 }
 
 cmd="${1:-}"
@@ -347,17 +421,21 @@ cmd="${1:-}"
 case "$cmd" in
   start) with_lock do_start ;;
   stop) with_lock do_stop ;;
-  clean) with_lock do_clean ;;
+  clean) with_lock do_clean; stop_daemon ;;
   status) do_status "${1:-}" ;;
   heal) need_root; ensure_state; with_lock heal_if_needed; echo OK ;;
   wait-start) with_lock do_wait_start "${1:-45}" ;;
-  autostart-on) need_root; ensure_state; touch "$FLAG_AUTO"; echo "autostart on" ;;
-  autostart-off) need_root; ensure_state; rm -f "$FLAG_AUTO"; echo "autostart off" ;;
+  daemon) start_daemon ;;
+  daemon-stop) need_root; stop_daemon; echo "OK daemon stopped" ;;
+  enable) need_root; ensure_state; rm -f "$FLAG_DISABLE"; touch "$FLAG_AUTO"; echo "zero-touch on" ;;
+  disable) need_root; ensure_state; touch "$FLAG_DISABLE"; with_lock do_stop || true; echo "zero-touch off" ;;
+  autostart-on) need_root; ensure_state; rm -f "$FLAG_DISABLE"; touch "$FLAG_AUTO"; echo "autostart on" ;;
+  autostart-off) need_root; ensure_state; touch "$FLAG_DISABLE"; echo "autostart off" ;;
   boot) boot_try ;;
   version) echo "$VERSION" ;;
   *)
-    echo "Duytai VPN Share $VERSION"
-    echo "Usage: duytai-vpnshare {start|stop|clean|status [--json]|heal|wait-start [sec]|autostart-on|autostart-off|boot|version}"
+    echo "Duytai VPN Share $VERSION (zero-touch Magisk/KernelSU)"
+    echo "Usage: duytai-vpnshare {start|stop|clean|status|daemon|enable|disable|boot|version}"
     exit 1
     ;;
 esac
