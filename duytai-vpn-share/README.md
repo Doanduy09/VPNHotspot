@@ -1,31 +1,27 @@
-# Duytai VPN Share v0.3.0 — zero-touch
+# Duytai VPN Share v0.3.1 — zero-touch (Samsung / KernelSU)
 
-Cài **một lần** vào **Magisk hoặc KernelSU** → reboot → dùng bình thường.
+## Cài
 
-## Anh chỉ cần
+1. KernelSU / Magisk → Modules → cài `Duytai-VPNShare-Magisk-v0.3.1.zip`
+2. **Reboot**
+3. Bật **v2flyNG** + **Hotspot** → tự share
 
-1. Cài `Duytai-VPNShare-Magisk-v0.3.0.zip` trong Magisk / KernelSU → **Reboot**
-2. Bật **v2flyNG** (Connected)
-3. Bật **Hotspot** (hoặc USB tethering)
+## Nếu vẫn không ra net
 
-→ Module **tự share**. Không `adb shell`, không gõ `duytai-vpnshare`.
+Trên PC (USB debugging):
 
-Máy kia nối Wi‑Fi hotspot của anh là đi qua V2Ray.
-
-## Tắt / bật lại (hiếm khi cần)
-
-```bash
-su -c duytai-vpnshare disable   # tắt zero-touch
-su -c duytai-vpnshare enable    # bật lại
-su -c duytai-vpnshare status --json
+```bat
+adb shell su -c "duytai-vpnshare diagnose"
+adb shell su -c "duytai-vpnshare start"
+adb shell su -c "duytai-vpnshare status --json"
 ```
 
-## Tải
+Gửi output `diagnose` để sửa tiếp.
 
-https://github.com/Doanduy09/VPNHotspot/releases
+## Fix trong 0.3.1
 
-## Ghi chú
-
-- Upstream Soft AP / block client: dùng app VPN Hotspot gốc trong repo.
-- Zero-touch = daemon sau boot tự `start` khi có `tun*` + iface hotspot; mất một trong hai thì `stop`.
-- Apache-2.0 — cảm ơn [Mygod/VPNHotspot](https://github.com/Mygod/VPNHotspot).
+- Samsung SoftAP `swlan0`
+- `ndc ipfwd` + `ndc nat enable`
+- `iptables-legacy` ưu tiên
+- KernelSU `boot-completed.sh`
+- Lệnh `diagnose`

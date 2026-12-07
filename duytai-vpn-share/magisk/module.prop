@@ -1,6 +1,6 @@
 id=duytai-vpnshare
 name=Duytai VPN Share
-version=v0.3.0
-versionCode=3
+version=v0.3.1
+versionCode=4
 author=DOANDUY
-description=ZERO-TOUCH: cài Magisk/KernelSU → reboot → bật v2flyNG + Hotspot là máy kia có net qua VPN. Không cần gõ lệnh.
+description=ZERO-TOUCH Magisk/KernelSU: v2flyNG+Hotspot tự share. Fix Samsung swlan0 + ndc nat + iptables-legacy.
