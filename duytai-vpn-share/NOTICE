@@ -1,0 +1,6 @@
+Duytai VPN Share
+Copyright DOANDUY Software
+
+This directory adds Magisk/CLI/UI helpers optimized for v2flyNG one-tap sharing.
+Routing concepts inspired by Mygod/VPNHotspot (Apache License 2.0).
+Upstream project: https://github.com/Mygod/VPNHotspot

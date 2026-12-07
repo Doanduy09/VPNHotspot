@@ -1,0 +1,6 @@
+id=duytai-vpnshare
+name=Duytai VPN Share
+version=v0.1.0
+versionCode=1
+author=DOANDUY
+description=One-tap share v2flyNG/v2rayNG VPN over system hotspot (root). Watchdog + boot autostart.

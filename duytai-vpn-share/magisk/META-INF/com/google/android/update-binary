@@ -1,0 +1,25 @@
+#!/sbin/sh
+umask 022
+OUTFD=$2
+ZIPFILE=$3
+ui_print() { echo "$1"; }
+abort() { ui_print "$1"; exit 1; }
+ui_print "- Duytai VPN Share Magisk module"
+TMP=/dev/tmp/duytai-vpnshare
+rm -rf "$TMP"
+mkdir -p "$TMP"
+unzip -o "$ZIPFILE" -d "$TMP" >&2 || abort "! unzip failed"
+[ -f "$TMP/module.prop" ] || abort "! Bad zip"
+MODID=$(grep '^id=' "$TMP/module.prop" | cut -d= -f2)
+MODPATH=/data/adb/modules/"$MODID"
+rm -rf "$MODPATH"
+mkdir -p "$MODPATH"
+cp -a "$TMP"/. "$MODPATH"/
+if [ -f "$MODPATH/system/bin/duytai-vpnshare.sh" ] && [ ! -f "$MODPATH/system/bin/duytai-vpnshare" ]; then
+  mv "$MODPATH/system/bin/duytai-vpnshare.sh" "$MODPATH/system/bin/duytai-vpnshare"
+fi
+chmod 755 "$MODPATH/service.sh" 2>/dev/null || true
+chmod 755 "$MODPATH/system/bin/duytai-vpnshare" 2>/dev/null || true
+ui_print "- Installed to $MODPATH"
+ui_print "- Reboot, then: su -c duytai-vpnshare start"
+exit 0
