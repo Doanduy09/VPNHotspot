@@ -1,10 +1,10 @@
 #!/system/bin/sh
-# Duytai VPN Share v0.3.1 — zero-touch VPN→tether (v2flyNG / KernelSU / Magisk / Samsung)
-# Apache-2.0 — ndc + iptables patterns inspired by Mygod/VPNHotspot routing.md
+# Duytai VPN Share v0.3.2 — zero-touch VPN→tether (v2flyNG / KernelSU / Magisk / Samsung)
+# Apache-2.0 — policy routing + NAT patterns from Mygod/VPNHotspot routing.md
 
 set -eu
 
-VERSION="0.3.1"
+VERSION="0.3.2"
 TAG="duytai-vpnshare"
 STATE_DIR="${STATE_DIR:-/data/adb/duytai-vpnshare}"
 FLAG_DISABLE="$STATE_DIR/disable"
@@ -18,10 +18,17 @@ DAEMON_PID="$STATE_DIR/daemon.pid"
 LOG_FILE="$STATE_DIR/debug.log"
 CHAIN="DUYTAI_VPNSHARE"
 CHAIN_NAT="DUYTAI_VPNSHARE_NAT"
+CHAIN_DNS="DUYTAI_VPNSHARE_DNS"
 CHAIN6="DUYTAI_VPNSHARE6"
 COMMENT="duytai-vpnshare"
-WATCH_SEC="${WATCH_SEC:-3}"
+WATCH_SEC="${WATCH_SEC:-2}"
 DAEMON_SEC="${DAEMON_SEC:-2}"
+# Match VPNHotspot routing.rs priorities (API 31+ base)
+RULE_PRI_UP=20700
+RULE_PRI_BLOCK=20900
+# Dedicated fallback table (avoid clobbering Android iface tables)
+ROUTE_TABLE=19851
+DNS_UPSTREAM="${DNS_UPSTREAM:-1.1.1.1}"
 
 log() {
   msg="$1"
@@ -63,12 +70,13 @@ with_lock() {
   fi
 }
 
-# Prefer legacy iptables on Android when both exist (nft wrapper can silently no-op on some OEMs)
 pick_iptables() {
   if [ -x /system/bin/iptables-legacy ]; then
     echo /system/bin/iptables-legacy
   elif command -v iptables-legacy >/dev/null 2>&1; then
     command -v iptables-legacy
+  elif [ -x /system/bin/iptables ]; then
+    echo /system/bin/iptables
   else
     command -v iptables
   fi
@@ -96,6 +104,14 @@ ipt6() {
 
 iface_exists() { [ -d "/sys/class/net/$1" ]; }
 
+iface_ifindex() {
+  if [ -r "/sys/class/net/$1/ifindex" ]; then
+    cat "/sys/class/net/$1/ifindex"
+    return 0
+  fi
+  ip -o link show "$1" 2>/dev/null | awk -F: '{print $1}' | tr -d ' '
+}
+
 iface_has_ipv4() {
   if command -v ip >/dev/null 2>&1; then
     ip -4 -o addr show dev "$1" 2>/dev/null | grep -q 'inet '
@@ -104,10 +120,26 @@ iface_has_ipv4() {
   return 0
 }
 
-# VPN: ANY tun*/meta/wvpn that exists (VpnService). Do NOT trust main default route alone —
-# Android policy routing often keeps default on wlan0/rmnet while VPN is tun0.
+iface_subnet() {
+  # e.g. 192.168.43.1/24 -> 192.168.43.0/24
+  line=$(ip -4 -o addr show dev "$1" 2>/dev/null | awk '{print $4}' | head -1)
+  [ -n "$line" ] || return 1
+  addr=${line%/*}
+  pfx=${line#*/}
+  IFS=. read -r a b c d <<EOF
+$addr
+EOF
+  case "$pfx" in
+    24) echo "$a.$b.$c.0/24" ;;
+    16) echo "$a.$b.0.0/16" ;;
+    8) echo "$a.0.0.0/8" ;;
+    *) echo "$line" ;;
+  esac
+}
+
+# VPN: ANY tun*/meta/wvpn (VpnService). Do not require main-table default.
 find_vpn_iface() {
-  for n in tun0 tun1 tun2 tun3 tun4 meta wvpn; do
+  for n in tun0 tun1 tun2 tun3 tun4 tun5 meta wvpn; do
     iface_exists "$n" || continue
     echo "$n"
     return 0
@@ -120,65 +152,92 @@ find_vpn_iface() {
   return 1
 }
 
-# Tether/hotspot downstream. Samsung often uses swlan0. Never use wlan0 STA / rmnet.
-find_tether_ifaces() {
-  out=""
-  add() {
-    n="$1"
-    case "$n" in
-      ""|lo|wlan0|dummy*|rmnet*|ccmni*|ifb*|sit*|ip6tnl*|gre*|bond*|tun*|meta|wvpn|v4-*) return 0 ;;
-    esac
-    iface_exists "$n" || return 0
-    case " $out " in
-      *" $n "*) ;;
-      *) out="$out $n" ;;
-    esac
-  }
+is_excluded_iface() {
+  case "$1" in
+    ""|lo|wlan0|dummy*|rmnet*|ccmni*|ifb*|sit*|ip6tnl*|gre*|bond*|tun*|meta|wvpn|v4-*|clat*|ipsec*|wlan0*)
+      return 0 ;;
+  esac
+  return 1
+}
 
-  # Known SoftAP / USB names (Samsung swlan0 is critical)
+# Collect tether ifaces into $TETHER_OUT (avoid pipe subshell losing state)
+TETHER_OUT=""
+tether_add() {
+  n="$1"
+  is_excluded_iface "$n" && return 0
+  iface_exists "$n" || return 0
+  case " $TETHER_OUT " in
+    *" $n "*) ;;
+    *) TETHER_OUT="$TETHER_OUT $n" ;;
+  esac
+}
+
+find_tether_from_dumpsys() {
+  command -v dumpsys >/dev/null 2>&1 || return 0
+  # Common lines: "Tethered interfaces: [swlan0]" / "ifaceName=swlan0"
+  dumpsys tethering 2>/dev/null | tr '[],=' '    ' | while read -r line; do
+    for w in $line; do
+      case "$w" in
+        swlan*|ap[0-9]*|wlan[1-9]*|p2p*|rndis*|usb*|ncm*|softap*|dualap*|eth0|bt-pan|bt_pan)
+          echo "$w"
+          ;;
+      esac
+    done
+  done
+}
+
+find_tether_ifaces() {
+  TETHER_OUT=""
+
   for name in swlan0 swlan1 ap0 ap1 softap0 soft_ap0 dualap0 \
               wlan1 wlan2 wlan3 p2p0 p2p-wlan0-0 p2p-p2p0-0 \
-              rndis0 usb0 ncm0 eth0; do
-    add "$name"
+              rndis0 usb0 ncm0 eth0 bt-pan; do
+    tether_add "$name"
   done
 
   for i in /sys/class/net/*; do
     n=$(basename "$i")
     case "$n" in
-      swlan*|ap*|softap*|soft_ap*|dualap*|p2p-*|p2p[0-9]*|rndis*|usb*|ncm*|wlan[1-9]*)
-        add "$n"
+      swlan*|ap[0-9]*|softap*|soft_ap*|dualap*|p2p-*|p2p[0-9]*|rndis*|usb*|ncm*|wlan[1-9]*|bt-pan|bt_pan)
+        tether_add "$n"
         ;;
     esac
   done
 
-  # Heuristic: private AP gateway IPs on unknown ifaces (excl. STA wlan0)
+  # dumpsys hint (best-effort)
+  for n in $(find_tether_from_dumpsys | sort -u); do
+    tether_add "$n"
+  done
+
+  # Private AP gateway ranges on any non-excluded iface (here-doc keeps tether_add in this shell)
   if command -v ip >/dev/null 2>&1; then
-    ip -4 -o addr show 2>/dev/null | while read -r _ num dev rest; do
-      case "$dev" in wlan0|lo|tun*|rmnet*|ccmni*) continue ;; esac
-      echo "$rest" | grep -Eq 'inet (192\.168\.(43|42|75|137|150|0)\.|10\.0\.0\.|172\.2[0-9]\.)' || continue
-      add "$dev"
-    done
+    while read -r _ _num dev rest; do
+      is_excluded_iface "$dev" && continue
+      echo "$rest" | grep -Eq 'inet (192\.168\.(43|42|75|137|150|0|49|50|1)\.|10\.0\.0\.|172\.2[0-9]\.)' || continue
+      tether_add "$dev"
+    done <<EOF
+$(ip -4 -o addr show 2>/dev/null || true)
+EOF
   fi
 
-  # Prefer ifaces that already have IPv4 (active SoftAP)
   preferred=""
   others=""
-  for n in $out; do
+  for n in $TETHER_OUT; do
     if iface_has_ipv4 "$n"; then
       preferred="$preferred $n"
     else
       others="$others $n"
     fi
   done
-  echo "$preferred $others" | xargs
+  # shellcheck disable=SC2086
+  echo $preferred $others | xargs
 }
 
 disable_tether_offload() {
   prev=$(settings get global tether_offload_disabled 2>/dev/null || echo "")
   printf '%s' "$prev" > "$FLAG_OFFLOAD"
   settings put global tether_offload_disabled 1 2>/dev/null || true
-  # Samsung / QCOM also honor this developer setting
-  settings put global tether_offload_disabled 1 2>/dev/null || true
+  settings put global tether_dun_required 0 2>/dev/null || true
   log "tether_offload_disabled=1 (prev=$prev)"
 }
 
@@ -195,12 +254,15 @@ restore_tether_offload() {
 
 sysctl_prep() {
   echo 1 > /proc/sys/net/ipv4/ip_forward
+  echo 1 > /proc/sys/net/ipv4/conf/all/forwarding 2>/dev/null || true
+  echo 1 > /proc/sys/net/ipv4/conf/default/forwarding 2>/dev/null || true
   for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
     echo 0 > "$f" 2>/dev/null || true
   done
   for f in /proc/sys/net/ipv4/conf/*/forwarding; do
     echo 1 > "$f" 2>/dev/null || true
   done
+  # Avoid "connected but no internet" via broken IPv6 on clients
   if [ -f /proc/sys/net/ipv6/conf/all/forwarding ]; then
     prev6=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || echo 0)
     printf '%s' "$prev6" > "$FLAG_IPV6"
@@ -216,27 +278,75 @@ restore_ipv6_forward() {
   fi
 }
 
-# Upstream VPN Hotspot uses named ndc ipfwd + ndc nat enable (routing.md).
 ndc_enable_pair() {
   down="$1"
   up="$2"
   if command -v ndc >/dev/null 2>&1; then
     ndc ipfwd enable "duytai_${down}" 2>/dev/null || ndc ipfwd enable tethering 2>/dev/null || true
-    # API: ndc nat enable <downstream> <upstream> 0
     ndc nat enable "$down" "$up" 0 2>/dev/null || true
     log "ndc: ipfwd+nat $down -> $up"
   fi
 }
 
+# VPNHotspot does NOT ndc nat disable (global key). Only disable our named ipfwd.
 ndc_disable_pair() {
   down="$1"
   if command -v ndc >/dev/null 2>&1; then
     ndc ipfwd disable "duytai_${down}" 2>/dev/null || true
-    ndc nat disable "$down" 2>/dev/null || true
   fi
 }
 
+clear_policy_routing() {
+  # Remove our rules by priority marker / table
+  if command -v ip >/dev/null 2>&1; then
+    # Delete any iif rules we may have added for known tethers
+    if [ -f "$STATE_DIR/tether_ifaces" ]; then
+      for t in $(cat "$STATE_DIR/tether_ifaces"); do
+        ip rule del iif "$t" lookup "$ROUTE_TABLE" priority "$RULE_PRI_UP" 2>/dev/null || true
+        # Also try Android iface-table form if we saved ifindex
+        if [ -f "$STATE_DIR/vpn_ifindex" ]; then
+          idx=$(cat "$STATE_DIR/vpn_ifindex")
+          ip rule del iif "$t" lookup $((1000 + idx)) priority "$RULE_PRI_UP" 2>/dev/null || true
+        fi
+        ip rule del iif "$t" unreachable priority "$RULE_PRI_BLOCK" 2>/dev/null || true
+      done
+    fi
+    ip route flush table "$ROUTE_TABLE" 2>/dev/null || true
+  fi
+}
+
+apply_policy_routing() {
+  vpn="$1"
+  shift
+  tethers="$*"
+  idx=$(iface_ifindex "$vpn") || idx=""
+  [ -n "$idx" ] && echo "$idx" > "$STATE_DIR/vpn_ifindex"
+
+  # Fallback dedicated table: default via VPN tun device
+  ip route replace default dev "$vpn" table "$ROUTE_TABLE" 2>/dev/null || \
+    ip route add default dev "$vpn" table "$ROUTE_TABLE" 2>/dev/null || true
+
+  for t in $tethers; do
+    iface_exists "$t" || continue
+    # Prefer Android per-iface table 1000+ifindex (netd VPN routes), plus our table
+    if [ -n "$idx" ]; then
+      atbl=$((1000 + idx))
+      ip rule del iif "$t" lookup "$atbl" priority "$RULE_PRI_UP" 2>/dev/null || true
+      ip rule add iif "$t" lookup "$atbl" priority "$RULE_PRI_UP" 2>/dev/null || \
+        ip rule add from all iif "$t" lookup "$atbl" pref "$RULE_PRI_UP" 2>/dev/null || true
+      log "ip rule iif $t lookup $atbl pri $RULE_PRI_UP"
+    fi
+    ip rule del iif "$t" lookup "$ROUTE_TABLE" priority $((RULE_PRI_UP + 1)) 2>/dev/null || true
+    ip rule add iif "$t" lookup "$ROUTE_TABLE" priority $((RULE_PRI_UP + 1)) 2>/dev/null || true
+    # Block escape to system default (cellular/wifi) if VPN tables miss
+    ip rule del iif "$t" unreachable priority "$RULE_PRI_BLOCK" 2>/dev/null || true
+    ip rule add iif "$t" unreachable priority "$RULE_PRI_BLOCK" 2>/dev/null || true
+    log "ip rule iif $t lookup $ROUTE_TABLE + unreachable"
+  done
+}
+
 flush_rules() {
+  clear_policy_routing
   if [ -f "$STATE_DIR/tether_ifaces" ]; then
     for t in $(cat "$STATE_DIR/tether_ifaces"); do
       ndc_disable_pair "$t"
@@ -248,6 +358,9 @@ flush_rules() {
   ipt -t nat -D POSTROUTING -j "$CHAIN_NAT" 2>/dev/null || true
   ipt -t nat -F "$CHAIN_NAT" 2>/dev/null || true
   ipt -t nat -X "$CHAIN_NAT" 2>/dev/null || true
+  ipt -t nat -D PREROUTING -j "$CHAIN_DNS" 2>/dev/null || true
+  ipt -t nat -F "$CHAIN_DNS" 2>/dev/null || true
+  ipt -t nat -X "$CHAIN_DNS" 2>/dev/null || true
   while ipt -t filter -D FORWARD -m comment --comment "$COMMENT" -j ACCEPT 2>/dev/null; do :; done
   while ipt -t nat -D POSTROUTING -m comment --comment "$COMMENT" -j MASQUERADE 2>/dev/null; do :; done
   ipt6 -t filter -D FORWARD -j "$CHAIN6" 2>/dev/null || true
@@ -261,17 +374,20 @@ apply_rules() {
   tethers="$*"
   [ -n "$vpn" ] && [ -n "$tethers" ] || return 1
 
-  log "apply ipt=$IPT_BIN vpn=$vpn tether=$tethers"
+  log "apply ipt=$IPT_BIN vpn=$vpn tether=$tethers dns=$DNS_UPSTREAM"
   sysctl_prep
   flush_rules
+  apply_policy_routing "$vpn" $tethers
 
-  # Open FORWARD policy path: insert our jump first
   ipt -t filter -N "$CHAIN" 2>/dev/null || ipt -t filter -F "$CHAIN"
   ipt -t nat -N "$CHAIN_NAT" 2>/dev/null || ipt -t nat -F "$CHAIN_NAT"
+  ipt -t nat -N "$CHAIN_DNS" 2>/dev/null || ipt -t nat -F "$CHAIN_DNS"
   ipt -t filter -C FORWARD -j "$CHAIN" 2>/dev/null || ipt -t filter -I FORWARD 1 -j "$CHAIN"
   ipt -t nat -C POSTROUTING -j "$CHAIN_NAT" 2>/dev/null || ipt -t nat -I POSTROUTING 1 -j "$CHAIN_NAT"
-  # Accept all in our chain by default then specific (some OEMs drop later)
-  ipt -t filter -A "$CHAIN" -m comment --comment "$COMMENT" -j ACCEPT 2>/dev/null || true
+  ipt -t nat -C PREROUTING -j "$CHAIN_DNS" 2>/dev/null || ipt -t nat -I PREROUTING 1 -j "$CHAIN_DNS"
+
+  # Soften OEM DROP policies for our path
+  ipt -t filter -P FORWARD ACCEPT 2>/dev/null || true
 
   ipt6 -t filter -N "$CHAIN6" 2>/dev/null || ipt6 -t filter -F "$CHAIN6"
   ipt6 -t filter -C FORWARD -j "$CHAIN6" 2>/dev/null || ipt6 -t filter -I FORWARD 1 -j "$CHAIN6"
@@ -279,17 +395,43 @@ apply_rules() {
   for t in $tethers; do
     iface_exists "$t" || continue
     ndc_enable_pair "$t" "$vpn"
-    ipt -t filter -I "$CHAIN" 1 -i "$t" -o "$vpn" -m comment --comment "$COMMENT" -j ACCEPT
-    ipt -t filter -I "$CHAIN" 1 -i "$vpn" -o "$t" -m state --state RELATED,ESTABLISHED -m comment --comment "$COMMENT" -j ACCEPT
-    ipt -t filter -I "$CHAIN" 1 -i "$t" -o "$vpn" -p udp --dport 53 -m comment --comment "$COMMENT" -j ACCEPT
-    ipt -t filter -I "$CHAIN" 1 -i "$t" -o "$vpn" -p tcp --dport 53 -m comment --comment "$COMMENT" -j ACCEPT
-    # Broad MASQUERADE out VPN + also out any (covers OEM path quirks)
-    ipt -t nat -A "$CHAIN_NAT" -o "$vpn" -m comment --comment "$COMMENT" -j MASQUERADE
-    ipt -t nat -A "$CHAIN_NAT" -s 192.168.0.0/16 -o "$vpn" -m comment --comment "$COMMENT" -j MASQUERADE
-    ipt -t nat -A "$CHAIN_NAT" -s 10.0.0.0/8 -o "$vpn" -m comment --comment "$COMMENT" -j MASQUERADE
-    ipt6 -t filter -A "$CHAIN6" -i "$t" -m comment --comment "$COMMENT" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
-    log "forward OK $t <-> $vpn"
+    subnet=$(iface_subnet "$t" 2>/dev/null || echo "")
+
+    # Forward both directions
+    ipt -t filter -I "$CHAIN" 1 -i "$t" -o "$vpn" -j ACCEPT
+    ipt -t filter -I "$CHAIN" 1 -i "$vpn" -o "$t" -m state --state RELATED,ESTABLISHED -j ACCEPT
+    ipt -t filter -I "$CHAIN" 1 -i "$t" -o "$vpn" -p udp --dport 53 -j ACCEPT
+    ipt -t filter -I "$CHAIN" 1 -i "$t" -o "$vpn" -p tcp --dport 53 -j ACCEPT
+    # Also accept any out from tether (policy routing pins VPN)
+    ipt -t filter -I "$CHAIN" 1 -i "$t" -j ACCEPT
+    ipt -t filter -I "$CHAIN" 1 -o "$t" -m state --state RELATED,ESTABLISHED -j ACCEPT
+
+    # MASQUERADE out VPN (subnet-scoped when known)
+    if [ -n "$subnet" ]; then
+      ipt -t nat -A "$CHAIN_NAT" -s "$subnet" -o "$vpn" -j MASQUERADE
+    fi
+    ipt -t nat -A "$CHAIN_NAT" -o "$vpn" -j MASQUERADE
+    ipt -t nat -A "$CHAIN_NAT" -s 192.168.0.0/16 -o "$vpn" -j MASQUERADE
+    ipt -t nat -A "$CHAIN_NAT" -s 10.0.0.0/8 -o "$vpn" -j MASQUERADE
+
+    # DNS: clients often use SoftAP gateway; redirect to public DNS via VPN
+    ipt -t nat -A "$CHAIN_DNS" -i "$t" -p udp --dport 53 -j DNAT --to-destination "${DNS_UPSTREAM}:53"
+    ipt -t nat -A "$CHAIN_DNS" -i "$t" -p tcp --dport 53 -j DNAT --to-destination "${DNS_UPSTREAM}:53"
+
+    # Block IPv6 on tether path (broken v6 = "no internet" UI)
+    ipt6 -t filter -A "$CHAIN6" -i "$t" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+    ipt6 -t filter -A "$CHAIN6" -o "$t" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+    for s6 in /proc/sys/net/ipv6/conf/"$t"/disable_ipv6; do
+      [ -f "$s6" ] && echo 1 > "$s6" 2>/dev/null || true
+    done
+
+    log "forward OK $t <-> $vpn subnet=${subnet:-?}"
   done
+
+  # Drop stale NAT mappings so new path takes effect
+  if command -v conntrack >/dev/null 2>&1; then
+    conntrack -F 2>/dev/null || true
+  fi
 }
 
 stop_watchdog() {
@@ -319,7 +461,16 @@ heal_if_needed() {
   [ -n "$tethers" ] || { log "heal: no tether"; return 0; }
   last=$(cat "$STATE_DIR/vpn_iface" 2>/dev/null || true)
   last_t=$(cat "$STATE_DIR/tether_ifaces" 2>/dev/null || true)
-  if [ "$vpn" != "$last" ] || [ "$tethers" != "$last_t" ] || ! ipt -t filter -L "$CHAIN" >/dev/null 2>&1; then
+  need=0
+  [ "$vpn" != "$last" ] && need=1
+  [ "$tethers" != "$last_t" ] && need=1
+  ipt -t filter -L "$CHAIN" >/dev/null 2>&1 || need=1
+  # Re-check policy rule still present
+  first=$(echo "$tethers" | awk '{print $1}')
+  if [ -n "$first" ] && command -v ip >/dev/null 2>&1; then
+    ip rule show 2>/dev/null | grep -q "iif $first" || need=1
+  fi
+  if [ "$need" -eq 1 ]; then
     log "heal re-apply $vpn / $tethers"
     apply_rules "$vpn" $tethers
     echo "$vpn" > "$STATE_DIR/vpn_iface"
@@ -332,13 +483,13 @@ do_start() {
   ensure_state
   : > "$LOG_FILE"
   vpn=$(find_vpn_iface) || {
-    echo "ERR:NO_VPN — Bật v2flyNG (Connected) trước. ifaces=$(ls /sys/class/net)" >&2
+    echo "ERR:NO_VPN — Bật v2flyNG (Connected) trước. ifaces=$(ls /sys/class/net 2>/dev/null | tr '\n' ' ')" >&2
     log "ERR NO_VPN"
     exit 2
   }
   tethers=$(find_tether_ifaces)
   if [ -z "$tethers" ]; then
-    echo "ERR:NO_TETHER — Bật Hotspot trước. nets=$(ls /sys/class/net)" >&2
+    echo "ERR:NO_TETHER — Bật Hotspot trước. nets=$(ls /sys/class/net 2>/dev/null | tr '\n' ' ')" >&2
     log "ERR NO_TETHER nets=$(ls /sys/class/net 2>/dev/null | tr '\n' ' ')"
     exit 3
   fi
@@ -348,7 +499,7 @@ do_start() {
   echo "$tethers" > "$STATE_DIR/tether_ifaces"
   date -u +%Y-%m-%dT%H:%M:%SZ > "$FLAG_RUN" 2>/dev/null || date +%s > "$FLAG_RUN"
   start_watchdog
-  echo "OK version=$VERSION vpn=$vpn tether=$tethers ipt=$IPT_BIN"
+  echo "OK version=$VERSION vpn=$vpn tether=$tethers ipt=$IPT_BIN table=$ROUTE_TABLE dns=$DNS_UPSTREAM"
   log "STARTED vpn=$vpn tether=$tethers"
 }
 
@@ -359,7 +510,7 @@ do_stop() {
   flush_rules
   restore_tether_offload
   restore_ipv6_forward
-  rm -f "$FLAG_RUN" "$STATE_DIR/vpn_iface" "$STATE_DIR/tether_ifaces"
+  rm -f "$FLAG_RUN" "$STATE_DIR/vpn_iface" "$STATE_DIR/tether_ifaces" "$STATE_DIR/vpn_ifindex"
   echo "OK stopped"
   log "STOPPED"
 }
@@ -371,7 +522,7 @@ do_clean() {
   flush_rules
   restore_tether_offload
   restore_ipv6_forward
-  rm -f "$FLAG_RUN" "$STATE_DIR/vpn_iface" "$STATE_DIR/tether_ifaces" "$WATCH_PID"
+  rm -f "$FLAG_RUN" "$STATE_DIR/vpn_iface" "$STATE_DIR/tether_ifaces" "$WATCH_PID" "$STATE_DIR/vpn_ifindex"
   echo "OK cleaned"
 }
 
@@ -388,6 +539,7 @@ do_status() {
   auto_enabled && zt=true
   daemon=no
   [ -f "$DAEMON_PID" ] && kill -0 "$(cat "$DAEMON_PID")" 2>/dev/null && daemon=yes
+  rules=$(ip rule show 2>/dev/null | grep -E "iif|19851|$RULE_PRI_UP|$RULE_PRI_BLOCK" | tr '\n' ';' | head -c 200)
   if [ "${1:-}" = "--json" ]; then
     printf '{"version":"%s","running":%s,"daemon":%s,"vpn":"%s","tether":"%s","chain":"%s","tether_offload_disabled":"%s","zerotouch":%s,"ipt":"%s"}\n' \
       "$VERSION" \
@@ -409,6 +561,7 @@ do_status() {
     echo "ipt=$IPT_BIN"
     echo "tether_offload_disabled=$offload"
     echo "zerotouch=$zt"
+    echo "ip_rules=${rules:-none}"
     echo "nets=$(ls /sys/class/net 2>/dev/null | tr '\n' ' ')"
   fi
 }
@@ -426,23 +579,35 @@ do_diagnose() {
   ip -4 -o addr show 2>/dev/null || true
   echo "--- ip -4 route ---"
   ip -4 route show 2>/dev/null | head -40 || true
+  echo "--- ip rule (filter) ---"
+  ip rule show 2>/dev/null | head -40 || true
+  echo "--- table $ROUTE_TABLE ---"
+  ip route show table "$ROUTE_TABLE" 2>/dev/null || true
+  echo "--- dumpsys tethering (head) ---"
+  dumpsys tethering 2>/dev/null | head -60 || true
   echo "--- detect ---"
   echo "vpn=$(find_vpn_iface 2>/dev/null || echo NONE)"
   echo "tether=$(find_tether_ifaces)"
+  echo "--- iptables FORWARD head ---"
+  ipt -t filter -L FORWARD -n -v 2>/dev/null | head -20 || true
+  echo "--- iptables NAT ---"
+  ipt -t nat -L "$CHAIN_NAT" -n -v 2>/dev/null | head -20 || true
+  ipt -t nat -L "$CHAIN_DNS" -n -v 2>/dev/null | head -20 || true
   echo "--- module ---"
   ls -la /data/adb/modules/duytai-vpnshare/system/bin/duytai-vpnshare 2>/dev/null || echo "module binary missing"
+  /system/bin/duytai-vpnshare version 2>/dev/null || true
   which duytai-vpnshare 2>/dev/null || true
   echo "--- status ---"
   do_status
   echo "--- last log ---"
-  tail -30 "$LOG_FILE" 2>/dev/null || true
+  tail -40 "$LOG_FILE" 2>/dev/null || true
   echo "=== end ==="
 }
 
 do_wait_start() {
   need_root
   ensure_state
-  timeout_s="${1:-60}"
+  timeout_s="${1:-90}"
   i=0
   while [ "$i" -lt "$timeout_s" ]; do
     if find_vpn_iface >/dev/null 2>&1 && [ -n "$(find_tether_ifaces)" ]; then
@@ -523,7 +688,12 @@ boot_try() {
     log "boot: disabled"
     exit 0
   fi
-  start_daemon
+  # Delay so SoftAP/VPN drivers come up on Samsung
+  (
+    sleep 25
+    start_daemon
+  ) &
+  echo "OK boot scheduled"
 }
 
 cmd="${1:-}"
@@ -535,7 +705,7 @@ case "$cmd" in
   status) do_status "${1:-}" ;;
   diagnose) do_diagnose ;;
   heal) need_root; ensure_state; with_lock heal_if_needed; echo OK ;;
-  wait-start) with_lock do_wait_start "${1:-60}" ;;
+  wait-start) do_wait_start "${1:-90}" ;;
   daemon) start_daemon ;;
   daemon-stop) need_root; stop_daemon; echo OK ;;
   enable) need_root; ensure_state; rm -f "$FLAG_DISABLE"; touch "$FLAG_AUTO"; start_daemon; echo "zero-touch on" ;;

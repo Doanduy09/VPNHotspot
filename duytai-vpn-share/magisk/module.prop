@@ -1,6 +1,6 @@
 id=duytai-vpnshare
 name=Duytai VPN Share
-version=v0.3.1
-versionCode=4
+version=v0.3.2
+versionCode=5
 author=DOANDUY
-description=ZERO-TOUCH Magisk/KernelSU: v2flyNG+Hotspot tự share. Fix Samsung swlan0 + ndc nat + iptables-legacy.
+description=ZERO-TOUCH: VPN→Hotspot. v0.3.2 thêm ip rule (policy routing) + DNS DNAT — fix máy khách có WiFi nhưng không ra net.

@@ -1,27 +1,28 @@
-# Duytai VPN Share v0.3.1 — zero-touch (Samsung / KernelSU)
+# Duytai VPN Share v0.3.2 — zero-touch (Samsung / KernelSU)
 
 ## Cài
 
-1. KernelSU / Magisk → Modules → cài `Duytai-VPNShare-Magisk-v0.3.1.zip`
+1. KernelSU → Modules → gỡ bản cũ → cài `Duytai-VPNShare-Magisk-v0.3.2.zip`
 2. **Reboot**
-3. Bật **v2flyNG** + **Hotspot** → tự share
+3. Bật **v2flyNG** (Connected) → bật **Hotspot** → máy khách thử net
 
 ## Nếu vẫn không ra net
 
-Trên PC (USB debugging):
+Trên PC (USB debugging), **bật sẵn VPN + Hotspot**, rồi:
 
 ```bat
-adb shell su -c "duytai-vpnshare diagnose"
+adb shell su -c "duytai-vpnshare version"
 adb shell su -c "duytai-vpnshare start"
-adb shell su -c "duytai-vpnshare status --json"
+adb shell su -c "duytai-vpnshare diagnose"
 ```
 
-Gửi output `diagnose` để sửa tiếp.
+Dán nguyên output `diagnose` (quan trọng).
 
-## Fix trong 0.3.1
+Trong v2flyNG: bật **Allow connections from the LAN** nếu có.
 
-- Samsung SoftAP `swlan0`
-- `ndc ipfwd` + `ndc nat enable`
-- `iptables-legacy` ưu tiên
-- KernelSU `boot-completed.sh`
-- Lệnh `diagnose`
+## Fix 0.3.2
+
+- Policy routing `ip rule iif SoftAP → table VPN` (máy khách có WiFi nhưng không internet)
+- DNS DNAT → 1.1.1.1 qua VPN
+- Samsung swlan0 + dumpsys tethering
+- iptables-legacy + ndc ipfwd/nat
